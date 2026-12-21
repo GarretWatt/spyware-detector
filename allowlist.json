@@ -1,0 +1,10 @@
+{
+  "_help": "See README. Add only items you have personally verified.",
+  "sha256": [],
+  "paths": [],
+  "signers": [],
+  "extension_ids": [],
+  "rules": [],
+  "defender_exclusions": [],
+  "bits_domains": ["microsoft.com", "windowsupdate.com", "windows.com", "gvt1.com", "google.com", "adobe.com", "mozilla.org"]
+}

@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.venv/
+build/
+dist/
+*.egg-info/
+# Scan reports contain hostnames, paths and command lines
+*report*.json
