@@ -6,6 +6,7 @@ import io
 import ntpath
 import os
 import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -41,11 +42,14 @@ def command_finding(category: str, title: str, command: str) -> Finding:
     return finding
 
 
-def check_registry_autoruns() -> list[Finding]:
+def check_registry_autoruns(admin: bool = False) -> list[Finding]:
     keys = [rf"{base}\{leaf}" for base in (_CV, _WOW)
             for leaf in ("Run", "RunOnce", r"Policies\Explorer\Run")]
     findings = []
-    for hive in HIVES:
+    hives = list(HIVES)
+    if admin:
+        hives += [f"HKEY_USERS\\{sid}" for sid in registry_subkeys("HKEY_USERS", "")]
+    for hive in hives:
         for key in keys:
             for name, value in registry_values(hive, key):
                 finding = command_finding("registry_autorun", f"{hive}\\{key}\\{name}", str(value))
@@ -75,12 +79,21 @@ def check_winlogon() -> list[Finding]:
     return findings
 
 
-def check_startup_folders() -> list[Finding]:
+def check_startup_folders(admin: bool = False) -> list[Finding]:
     suffix = r"Microsoft\Windows\Start Menu\Programs\Startup"
     items: list[str] = []
+    roots = []
     for variable in ("APPDATA", "PROGRAMDATA"):
-        folder = Path(os.environ.get(variable, "")) / suffix
-        if os.environ.get(variable) and folder.is_dir():
+        if os.environ.get(variable):
+            roots.append(Path(os.environ.get(variable, "")) / suffix)
+    if admin:
+        users = Path(os.environ.get("SystemDrive", "C:")) / "Users"
+        if users.is_dir():
+            for profile in users.iterdir():
+                if profile.is_dir() and profile.name.lower() not in ("default", "public"):
+                    roots.append(profile / "AppData" / "Roaming" / suffix)
+    for folder in roots:
+        if folder.is_dir():
             items += [str(p) for p in folder.iterdir() if p.name.lower() != "desktop.ini"]
     links = [p for p in items if p.lower().endswith(".lnk")]
     targets: dict[str, str] = {}
@@ -107,12 +120,70 @@ def parse_schtasks(text: str) -> list[dict[str, str]]:
     return [row for row in reader if row.get("TaskName") != "TaskName"]
 
 
+def parse_schtasks_xml(text: str) -> list[dict[str, str]]:
+    """Parse scheduled-task XML/PowerShell XML-independent of display locale."""
+    rows: list[dict[str, str]] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            root = ET.fromstring(line)
+        except ET.ParseError:
+            continue
+        def local_name(tag: str) -> str:
+            return tag.rsplit("}", 1)[-1]
+        name = None
+        for element in root.iter():
+            if local_name(element.tag) == "URI":
+                name = element.text
+                break
+        for action in (e for e in root.iter() if local_name(e.tag) in ("Exec", "ComHandler")):
+            tag = local_name(action.tag)
+            if tag not in ("Exec", "ComHandler"):
+                continue
+            program = ""
+            arguments = ""
+            for element in action.iter():
+                child = local_name(element.tag)
+                if child == "Command" or child == "ClassId":
+                    program = element.text or program
+                elif child == "Arguments":
+                    arguments = element.text or ""
+            command = f"{program} {arguments}".strip()
+            if command:
+                rows.append({"TaskName": name or "", "Task To Run": command})
+    return rows
+
+
 def check_scheduled_tasks() -> list[Finding]:
-    exe = os.path.join(SYSTEM_ROOT, r"System32\schtasks.exe")
-    output = run([exe, "/query", "/fo", "CSV", "/v"], timeout=120, encoding="oem")
+    script = (
+        "@(Get-ScheduledTask -ErrorAction Stop | ForEach-Object { "
+        "$task=$_; @($_.Actions | ForEach-Object { "
+        "[pscustomobject]@{name=$task.TaskName;task=$task.TaskPath;execute=$_.Execute;"
+        "arguments=$_.Arguments;classId=$_.ClassId}}) }) | ConvertTo-Json -Compress"
+    )
     findings, seen = [], set()
-    for row in parse_schtasks(output):
-        name, action = row.get("TaskName") or "", (row.get("Task To Run") or "").strip()
+    try:
+        rows = powershell_json(script)
+    except Exception:
+        # One final locale-independent fallback: export one XML task object at a time.
+        script = (
+            "@(Get-ScheduledTask -ErrorAction Stop | ForEach-Object { "
+            "$task=$_; @($task.Actions | ForEach-Object { "
+            "[pscustomobject]@{name=$task.TaskName;path=$task.TaskPath;"
+            "execute=$_.Execute;arguments=$_.Arguments;classId=$_.ClassId}}))"
+            " | ConvertTo-Json -Compress"
+        )
+        rows = powershell_json(script)
+    for row in rows:
+        name = str(row.get("task") or row.get("path") or row.get("name")
+                   or row.get("TaskName") or "")
+        action = str(row.get("execute") or row.get("classId")
+                     or row.get("Task To Run") or "").strip()
+        arguments = str(row.get("arguments") or "").strip()
+        if arguments:
+            action = f"{action} {arguments}".strip()
         if not action or action == "COM handler" or (name, action) in seen:
             continue
         seen.add((name, action))  # one row per trigger otherwise
@@ -215,6 +286,26 @@ def check_appinit_dlls() -> list[Finding]:
     return findings
 
 
+def check_com_hijacking() -> list[Finding]:
+    """Check HKCU CLSID InprocServer32 overrides; HKLM defaults are not treated as hijacks."""
+    findings = []
+    root = r"Software\Classes\CLSID"
+    for clsid in registry_subkeys("HKEY_CURRENT_USER", root):
+        key = rf"{root}\{clsid}\InprocServer32"
+        values = {name.lower(): value for name, value in registry_values("HKEY_CURRENT_USER", key)}
+        if not values:
+            continue
+        server = str(values.get("", "") or next(iter(values.values()), ""))
+        if not server:
+            continue
+        finding = command_finding("com_hijack", f"HKCU CLSID {clsid}", server)
+        finding.add("persist.com_hijack", 55,
+                    "HKCU InprocServer32 override can redirect COM activation")
+        finding.details["clsid"] = clsid
+        findings.append(finding)
+    return findings
+
+
 def classify_exclusion(kind: str, value: str) -> Finding:
     finding = Finding("defender_exclusion", f"{kind}: {value}", details={"value": value})
     lowered = value.lower().rstrip("\\*")
@@ -274,12 +365,19 @@ def check_bits_jobs(allowlist: Allowlist, admin: bool) -> list[Finding]:
     return findings
 
 
-def check_powershell_profiles() -> list[Finding]:
+def check_powershell_profiles(admin: bool = False) -> list[Finding]:
     home = Path(os.environ.get("USERPROFILE", str(Path.home())))
     documents = [home / "Documents", Path(os.environ.get("OneDrive", str(home / "OneDrive"))) / "Documents"]
     folders = [d / sub for d in documents for sub in ("WindowsPowerShell", "PowerShell")]
     folders += [Path(SYSTEM_ROOT) / s / r"WindowsPowerShell\v1.0" for s in ("System32", "SysWOW64")]
     folders.append(Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "PowerShell" / "7")
+    if admin:
+        users = Path(os.environ.get("SystemDrive", "C:")) / "Users"
+        if users.is_dir():
+            for profile in users.iterdir():
+                if profile.is_dir():
+                    for base in (profile / "Documents", profile / "OneDrive" / "Documents"):
+                        folders += [base / "WindowsPowerShell", base / "PowerShell"]
     findings = []
     for folder in folders:
         for name in ("profile.ps1", "Microsoft.PowerShell_profile.ps1",

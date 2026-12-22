@@ -93,7 +93,11 @@ def verify_signatures(paths: list[str]) -> dict[str, dict[str, str]]:
 
 def registry_values(hive: str, subkey: str) -> Iterator[tuple[str, Any]]:
     """Yield values from the 64-bit registry view (Wow6432Node is addressed explicitly)."""
-    root = getattr(winreg, hive)
+    if hive.startswith("HKEY_USERS\\"):
+        root = winreg.HKEY_USERS
+        subkey = hive.split("\\", 1)[1] + "\\" + subkey
+    else:
+        root = getattr(winreg, hive)
     try:
         with winreg.OpenKey(root, subkey, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
             for index in range(winreg.QueryInfoKey(key)[1]):
@@ -104,7 +108,11 @@ def registry_values(hive: str, subkey: str) -> Iterator[tuple[str, Any]]:
 
 
 def registry_subkeys(hive: str, subkey: str) -> list[str]:
-    root = getattr(winreg, hive)
+    if hive.startswith("HKEY_USERS\\"):
+        root = winreg.HKEY_USERS
+        subkey = hive.split("\\", 1)[1] + "\\" + subkey
+    else:
+        root = getattr(winreg, hive)
     try:
         with winreg.OpenKey(root, subkey, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
             return [winreg.EnumKey(key, i) for i in range(winreg.QueryInfoKey(key)[0])]

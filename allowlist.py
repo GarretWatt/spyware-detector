@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,19 @@ class Allowlist:
             raise ValueError("allowlist must be a JSON object")
         return cls(data)
 
+    def validation_warnings(self) -> list[str]:
+        warnings: list[str] = []
+        broad = re.compile(r"^[A-Za-z]:[\\/]\*$")
+        for key in ("paths", "sha256", "signers", "rules"):
+            for value in self.data[key]:
+                text = str(value if key != "rules" else value.get("contains", ""))
+                if key == "paths" and broad.match(text):
+                    warnings.append(f"Allowlist '{key}' has overly broad wildcard: {text}")
+                if key == "rules" and isinstance(value, dict):
+                    if not value.get("rule_id") or not value.get("contains"):
+                        warnings.append("Allowlist rule entries require both 'rule_id' and 'contains'")
+        return warnings
+
     def bits_domain_allowed(self, host: str) -> bool:
         host = host.lower()
         return any(host == d.lower() or host.endswith("." + d.lower())
@@ -48,9 +62,8 @@ class Allowlist:
         if finding.indicators and all(i.rule_id in excepted for i in finding.indicators):
             return True
 
-        if finding.details.get("extension_id") in self.data["extension_ids"]:
-            return True
-        if finding.category == "defender_exclusion":
+        if (finding.category == "defender_exclusion"
+                and any(i.kind == LOCATION for i in finding.indicators)):
             value = str(finding.details.get("value", "")).lower()
             return any(value == expand_env(v).lower() for v in self.data["defender_exclusions"])
 

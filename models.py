@@ -42,21 +42,47 @@ class Finding:
         """Combine indicator weights with signature and VirusTotal context (0-100)."""
         signature = self.file.get("signature_status")
         total = 0.0
+        breakdown: list[dict[str, Any]] = []
         for ind in self.indicators:
             softened = signature == "Valid" and ind.kind == LOCATION
-            total += ind.weight * (0.4 if softened else 1.0)
+            contributed = round(ind.weight * (0.4 if softened else 1.0))
+            total += contributed
+            breakdown.append({
+                "rule_id": ind.rule_id,
+                "indicator": ind.reason,
+                "weight": ind.weight,
+                "contributed": contributed,
+                "kind": ind.kind,
+                "signature_discount_applied": softened,
+            })
         if self.indicators:
             if signature == "NotSigned":
                 total += 20
+                breakdown.append({"rule_id": "signature.not_signed", "indicator": "File is not signed",
+                                  "weight": 20, "contributed": 20, "kind": "location",
+                                  "signature_discount_applied": False})
             elif signature == "HashMismatch":
                 total += 45
+                breakdown.append({"rule_id": "signature.hash_mismatch", "indicator": "Authenticode hash mismatch",
+                                  "weight": 45, "contributed": 45, "kind": "behavior",
+                                  "signature_discount_applied": False})
             elif signature == "NotTrusted":
                 total += 25
+                breakdown.append({"rule_id": "signature.not_trusted", "indicator": "Signature is not trusted",
+                                  "weight": 25, "contributed": 25, "kind": "location",
+                                  "signature_discount_applied": False})
         hits = self.file.get("vt_malicious") or 0
         if hits >= 5:
             total += 60
+            breakdown.append({"rule_id": "vt.malicious", "indicator": "VirusTotal malicious verdict",
+                              "weight": 60, "contributed": 60, "kind": "behavior",
+                              "signature_discount_applied": False})
         elif hits:
             total += 15
+            breakdown.append({"rule_id": "vt.suspicious", "indicator": "VirusTotal detection",
+                              "weight": 15, "contributed": 15, "kind": "behavior",
+                              "signature_discount_applied": False})
+        self.details["_score_breakdown"] = breakdown
         self.score = min(100, round(total))
         return self.score
 
@@ -69,7 +95,18 @@ class Finding:
             "path": self.path,
             "command": self.command,
             "reasons": [
-                {"rule_id": i.rule_id, "weight": i.weight, "reason": i.reason}
+                {
+                    "rule_id": i.rule_id,
+                    "weight": i.weight,
+                    "reason": i.reason,
+                    "kind": i.kind,
+                    "signature_discount_applied": (
+                        self.file.get("signature_status") == "Valid" and i.kind == LOCATION
+                    ),
+                    "contributed_weight": round(
+                        i.weight * (0.4 if self.file.get("signature_status") == "Valid" and i.kind == LOCATION else 1)
+                    ),
+                }
                 for i in self.indicators
             ],
             "file": self.file,

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import json
 import platform
 import socket
 import sys
@@ -23,6 +24,7 @@ LIMITED_WITHOUT_ADMIN = [
     "Defender Exclusions: not readable",
     "BITS Jobs: current user's jobs only",
     "Temp Executables: protected folders such as Windows\\Temp are skipped",
+    "Offline NTUSER.DAT hives: not loaded; offline profile registry data is skipped",
 ]
 
 
@@ -35,6 +37,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--allowlist", type=Path, help="default: ./allowlist.json if present")
     parser.add_argument("--vt-key", metavar="KEY",
                         help="enable VirusTotal hash lookups; use - to be prompted")
+    parser.add_argument("--redact", action="store_true",
+                        help="mask likely secrets in command lines in the report")
+    parser.add_argument("--format", choices=("json", "md", "html"), default="json",
+                        help="report format (default: json)")
+    parser.add_argument("--diff", type=Path, metavar="BASELINE.json",
+                        help="report only findings that are new or changed from a prior JSON report")
+    parser.add_argument("--vt-max", type=int, default=20,
+                        help="maximum SHA-256 hashes to submit to VirusTotal (default: 20)")
     parser.add_argument("--version", action="version", version=__version__)
     return parser
 
@@ -44,23 +54,27 @@ def build_checks(fast: bool, admin: bool, allowlist: Allowlist) -> list[tuple[st
 
     checks: list[tuple[str, Callable[[], list[Finding]]]] = [
         ("Processes and Network", processes.check_processes),
-        ("Registry Autoruns", p.check_registry_autoruns),
+        ("Registry Autoruns", lambda: p.check_registry_autoruns(admin)),
         ("Winlogon", p.check_winlogon),
-        ("Startup Folders", p.check_startup_folders),
+        ("Startup Folders", lambda: p.check_startup_folders(admin)),
         ("Scheduled Tasks", p.check_scheduled_tasks),
         ("WMI Subscriptions", p.check_wmi_subscriptions),
         ("IFEO Hijacks", p.check_ifeo),
         ("AppInit DLLs", p.check_appinit_dlls),
         ("Defender Exclusions", p.check_defender_exclusions),
-        ("PowerShell Profiles", p.check_powershell_profiles),
+        ("PowerShell Profiles", lambda: p.check_powershell_profiles(admin)),
         ("Hosts File", system.check_hosts_file),
+        ("COM Hijacking", p.check_com_hijacking),
+        ("DNS/Proxy Settings", system.check_network_settings),
+        ("DNS Client Cache", system.check_dns_cache),
     ]
     if not fast:
         checks += [
             ("Services", p.check_services),
             ("BITS Jobs", lambda: p.check_bits_jobs(allowlist, admin)),
-            ("Browser Extensions", extensions.check_browser_extensions),
+            ("Browser Extensions", lambda: extensions.check_browser_extensions(admin)),
             ("Temp Executables", system.check_temp_executables),
+            ("Windows Event Logs", system.check_event_logs),
         ]
     return checks
 
@@ -119,12 +133,18 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError) as error:
         print(f"Cannot load allowlist: {error}", file=sys.stderr)
         return 2
+    for warning in allowlist.validation_warnings():
+        print(f"WARNING: {warning}")
     key = getpass.getpass("VirusTotal API key: ") if args.vt_key == "-" else args.vt_key
 
-    from .report import console_table, write_json
+    from .report import console_table
     admin = is_admin()
     print(f"Windows Spyware Detector {__version__}")
     print(f"Allowlist: {path.resolve() if path else 'none'}")
+    if path:
+        print(f"Allowlist loaded: {path.resolve()} ({len(allowlist.data['rules'])} rule(s))")
+    else:
+        print("Allowlist loaded: none")
     if not admin:
         print("\nWARNING: not running as administrator. Limited visibility:")
         for line in LIMITED_WITHOUT_ADMIN:
@@ -147,8 +167,26 @@ def main(argv: list[str] | None = None) -> int:
     if key:
         from .virustotal import enrich
         print("[*] VirusTotal lookups (rate limited)")
-        warnings += enrich([f for f in findings if f.score >= REPORT_THRESHOLD], key)
+        warnings += enrich([f for f in findings if f.score >= REPORT_THRESHOLD], key,
+                           limit=max(0, args.vt_max))
     reported, suppressed = finalise(findings, allowlist)
+    if args.diff:
+        try:
+            baseline = json.loads(args.diff.read_text(encoding="utf-8-sig"))
+            if not isinstance(baseline, dict):
+                raise ValueError("baseline must be a JSON report object")
+            from .report import diff_findings
+            reported = diff_findings(baseline, reported)
+            print(f"Diff: showing findings new or changed from {args.diff.resolve()}")
+        except (OSError, ValueError, json.JSONDecodeError) as error:
+            print(f"Cannot load baseline: {error}", file=sys.stderr)
+            return 2
+    if args.redact:
+        from .report import redact_command
+        for finding in reported:
+            finding.command = redact_command(finding.command)
+            if "command" in finding.details:
+                finding.details["command"] = redact_command(str(finding.details["command"]))
 
     metadata = {
         "tool_version": __version__,
@@ -161,6 +199,7 @@ def main(argv: list[str] | None = None) -> int:
         "allowlisted_count": suppressed,
         "incomplete_checks": errors,
         "warnings": warnings,
+        "offline_profile_hives": "Not loaded read-only; unloaded NTUSER.DAT registry hives are skipped",
     }
     print("\n" + console_table(reported))
     for warning in warnings:
@@ -168,8 +207,9 @@ def main(argv: list[str] | None = None) -> int:
     if errors:
         print(f"\n{len(errors)} check(s) incomplete; a short report does not mean the PC is clean.")
     try:
-        write_json(args.output, metadata, reported)
-    except OSError as error:
+        from .report import write_report
+        write_report(args.output, args.format, metadata, reported)
+    except (OSError, ValueError) as error:
         print(f"Cannot write report: {error}", file=sys.stderr)
         return 2
     print(f"Report: {args.output.resolve()}")
